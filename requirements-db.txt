@@ -1,0 +1,4 @@
+# Data access layer (cardorama_db) for the existing Supabase Postgres. Kept apart from requirements.txt
+# so the Forge image does not need it yet.
+sqlalchemy>=2.0.30,<3
+psycopg[binary]>=3.2,<4

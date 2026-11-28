@@ -31,3 +31,14 @@ Exemplo JSON: `{"format":"commander","games":1,"decks":[{"name":"Deck A","deckli
 2. Rodar partida real e analisar logs de cartas/decks antes da homologação.
 3. Implementar fila persistente e controle de usuários no Cardorama.
 4. Avaliar licença GPL-3.0 do Forge e condições de uso.
+
+## Banco de dados (cardorama_db)
+
+Camada de acesso às tabelas **já existentes** no Supabase (projeto MatchDeck, Postgres 17, schema `public`). Este repositório não cria nem migra tabelas: o schema e o import do Scryfall (`catalog_sync_runs`) são mantidos no Supabase. Independente do código Forge: nada em `cardorama_db/` importa `api.py`, `parsing.py` ou `details.py`, e a imagem Docker atual não o inclui.
+
+- Dependências: `pip install -r requirements-db.txt`
+- Conexão: `DATABASE_URL` (string de conexão Postgres do Supabase; `postgres://` e `postgresql://` são aceitos).
+- Models parciais (só as colunas usadas) em `cardorama_db/models.py`: `mtg_cards`, `mtg_sets`, `mtg_printings`, `mtg_card_localizations`, `decks`, `deck_categories`, `deck_cards`.
+- Helpers em `cardorama_db/queries.py`: `resolve_card` (busca por nome), `deck_lines`, `active_decks` e `to_decklist_text` (formato aceito por `convert`).
+- Coleções ficam no Turso e ainda não estão mapeadas.
+- Testes: `TEST_DATABASE_URL=postgresql://.../cardorama_test pytest test_cardorama_db.py`. Use um Postgres local descartável, porque o teste apaga e recria as tabelas.
