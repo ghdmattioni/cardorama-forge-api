@@ -51,25 +51,35 @@ def test_resolve_card(session):
     assert resolve_card(session, "Black Lotus") is None
 
 
-def test_deck_lines_text_and_active_decks(session):
+def test_deck_lines_text_and_ownership(session):
     from datetime import datetime, timezone
-    from cardorama_db.models import Deck, DeckCard
-    from cardorama_db.queries import active_decks, deck_lines, to_decklist_text
-    deck = Deck(user_id=USER, name="Slivers", format="commander", commander_oracle_id=ELDA)
-    deck.cards = [DeckCard(oracle_id=ELDA, board="commander", quantity=1),
-                  DeckCard(oracle_id=SOL, board="main", quantity=1),
-                  DeckCard(oracle_id=FIRE, board="mainboard", quantity=1),
-                  DeckCard(oracle_id=FIRE, board="main", quantity=1),  # summed with the alias above
-                  DeckCard(oracle_id=None, card_name="Mystery Card", board=None, quantity=1),
-                  DeckCard(oracle_id=SOL, board="sideboard", quantity=1)]
+    import sqlalchemy.exc
+    from cardorama_db.models import Deck, DeckCard, MtgPrinting, MtgSet
+    from cardorama_db.queries import active_decks, deck_lines, get_user_deck, to_decklist_text
+    session.add(MtgSet(code="cmm", name="Commander Masters")); session.flush()
+    printing = MtgPrinting(id=uuid.UUID(int=10), oracle_id=FIRE, set_code="cmm", collector_number="1", name="Fire // Ice")
+    session.add(printing); session.flush()
+    deck = Deck(user_id=USER, name="Slivers", commander_oracle_id=ELDA)
+    deck.cards = [DeckCard(oracle_id=SOL, card_name="sol ring", quantity=1),
+                  DeckCard(printing_id=printing.id, card_name="Feu // Glace", quantity=1, finish="foil"),
+                  DeckCard(oracle_id=FIRE, card_name="Fire // Ice", quantity=1),
+                  DeckCard(oracle_id=SOL, card_name="Sol Ring", board="sideboard", quantity=1)]
     gone = Deck(user_id=USER, name="Old", deleted_at=datetime.now(timezone.utc))
     session.add_all([deck, gone]); session.flush()
     lines = deck_lines(session, deck.id)
-    assert lines[0] == ("commander", 1, "Elda, Conjurer of Spectacle")
-    assert ("main", 2, "Fire // Ice") in lines and ("sideboard", 1, "Sol Ring") in lines
+    assert lines == [("commander", 1, "Elda, Conjurer of Spectacle"), ("main", 2, "Fire // Ice"),
+                     ("main", 1, "Sol Ring"), ("sideboard", 1, "Sol Ring")]
     assert to_decklist_text(lines) == ("[Commander]\n1 Elda, Conjurer of Spectacle\n"
-                                       "[Main]\n2 Fire // Ice\n1 Mystery Card\n1 Sol Ring\n")
+                                       "[Main]\n2 Fire // Ice\n1 Sol Ring\n")
     assert [d.name for d in active_decks(session, USER)] == ["Slivers"]
+    assert get_user_deck(session, deck.id, USER) is deck
+    assert get_user_deck(session, deck.id, uuid.UUID(int=7)) is None
+    assert get_user_deck(session, gone.id, USER) is None
+    for bad in (dict(oracle_id=SOL, card_name="Sol Ring", board="commander", quantity=1),
+                dict(card_name="Sol Ring", quantity=1)):  # no oracle_id nor printing_id
+        with pytest.raises(sqlalchemy.exc.IntegrityError):
+            with session.begin_nested():
+                session.add(DeckCard(deck_id=deck.id, **bad)); session.flush()
 
 
 def test_decklist_text_accepted_by_forge_converter():

@@ -39,6 +39,7 @@ Camada de acesso às tabelas **já existentes** no Supabase (projeto MatchDeck, 
 - Dependências: `pip install -r requirements-db.txt`
 - Conexão: `DATABASE_URL` (string de conexão Postgres do Supabase; `postgres://` e `postgresql://` são aceitos).
 - Models parciais (só as colunas usadas) em `cardorama_db/models.py`: `mtg_cards`, `mtg_sets`, `mtg_printings`, `mtg_card_localizations`, `decks`, `deck_categories`, `deck_cards`.
-- Helpers em `cardorama_db/queries.py`: `resolve_card` (busca por nome), `deck_lines`, `active_decks` e `to_decklist_text` (formato aceito por `convert`).
+- Helpers em `cardorama_db/queries.py`: `resolve_card` (busca por nome), `get_user_deck`, `active_decks`, `deck_lines` e `to_decklist_text` (formato aceito por `convert`). O comandante vem de `decks.commander_oracle_id`; `deck_cards.board` aceita só main/sideboard/maybeboard.
+- RLS: uma conexão Postgres direta ignora as políticas `auth.uid()` do Supabase. Todo acesso a decks precisa filtrar por `user_id` no código (use `get_user_deck`).
 - Coleções ficam no Turso e ainda não estão mapeadas.
 - Testes: `TEST_DATABASE_URL=postgresql://.../cardorama_test pytest test_cardorama_db.py`. Use um Postgres local descartável, porque o teste apaga e recria as tabelas.
