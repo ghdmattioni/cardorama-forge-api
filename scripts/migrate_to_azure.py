@@ -2,7 +2,7 @@
 
 Uso:
     pip install -r scripts/requirements-migration.txt   # e o "ODBC Driver 18 for SQL Server"
-    python scripts/migrate_to_azure.py --apply-schema     # cria as tabelas (001 e 002)
+    python scripts/migrate_to_azure.py --migrate          # aplica os arquivos SQL ainda não aplicados
     python scripts/migrate_to_azure.py --dry-run          # só conta linhas
     python scripts/migrate_to_azure.py                    # copia
 
@@ -36,8 +36,7 @@ import pyodbc
 import requests
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCHEMA_FILES = [ROOT / "migrations/azure-sql/001_schema.sql",
-                ROOT / "migrations/azure-sql/002_collections_and_decks.sql"]
+MIGRATIONS_DIR = ROOT / "migrations/azure-sql"
 
 # Dados que não vão para o banco novo (experimentos encerrados).
 SKIP_DATA = {
@@ -52,14 +51,45 @@ LANG_FIXES = {"Portuguese (Brazil)": "pt"}
 BATCH = 2000
 
 
-def apply_schema(dst) -> None:
+def sql_blocks(text: str):
+    """Divide um arquivo T-SQL nos lotes separados por GO, sem lotes só de comentário."""
+    for block in re.split(r"^GO\s*$", text, flags=re.M):
+        if any(l.strip() and not l.strip().startswith("--") for l in block.splitlines()):
+            yield block
+
+
+def migrate(dst) -> list[str]:
+    """Aplica, em ordem, os arquivos de migrations/azure-sql que ainda não rodaram.
+
+    Cada arquivo roda numa transação e fica registrado em schema_migrations; se falhar,
+    nada dele fica no banco. Rodar de novo não repete o que já foi aplicado.
+    """
     cur = dst.cursor()
-    for path in SCHEMA_FILES:
-        for block in re.split(r"^GO\s*$", path.read_text(), flags=re.M):
-            if block.strip() and not all(l.strip().startswith("--") or not l.strip() for l in block.splitlines()):
+    cur.execute(
+        "if object_id('schema_migrations') is null "
+        "create table schema_migrations (filename nvarchar(200) not null primary key, "
+        "applied_at datetimeoffset not null default sysdatetimeoffset())"
+    )
+    dst.commit()
+    done = {r[0] for r in cur.execute("select filename from schema_migrations").fetchall()}
+    applied = []
+    for path in sorted(MIGRATIONS_DIR.glob("*.sql")):
+        if path.name in done:
+            continue
+        try:
+            for block in sql_blocks(path.read_text()):
                 cur.execute(block)
-        dst.commit()
+            cur.execute("insert into schema_migrations (filename) values (?)", path.name)
+            dst.commit()
+        except Exception:
+            dst.rollback()
+            print("falhou:", path.name)
+            raise
+        applied.append(path.name)
         print("aplicado:", path.name)
+    if not applied:
+        print("nenhuma migração pendente")
+    return applied
 
 
 def target_tables(dst):
@@ -254,14 +284,15 @@ def turso_value_fix(cols):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--apply-schema", action="store_true", help="cria as tabelas no Azure SQL e sai")
+    ap.add_argument("--migrate", "--apply-schema", action="store_true",
+                    help="aplica os arquivos SQL pendentes no Azure SQL e sai")
     ap.add_argument("--dry-run", action="store_true", help="só conta linhas na origem e no destino")
     ap.add_argument("--only", nargs="*", help="copiar só estas tabelas")
     args = ap.parse_args()
 
     dst = pyodbc.connect(os.environ["AZURE_SQL_CONNECTION_STRING"], autocommit=False)
-    if args.apply_schema:
-        apply_schema(dst)
+    if args.migrate:
+        migrate(dst)
         return 0
     src = psycopg.connect(os.environ["SUPABASE_DB_URL"])
     turso = None
