@@ -1,31 +1,45 @@
-"""Copia os dados do Supabase (Postgres) e do Turso (libSQL) para o Azure Database for PostgreSQL.
+"""Copia os dados do Supabase (Postgres) e do Turso (libSQL) para o Azure SQL Database.
 
 Uso:
-    pip install -r scripts/requirements-migration.txt
-    python scripts/migrate_to_azure.py --dry-run      # só conta linhas
-    python scripts/migrate_to_azure.py                # copia
+    pip install -r scripts/requirements-migration.txt   # e o "ODBC Driver 18 for SQL Server"
+    python scripts/migrate_to_azure.py --apply-schema     # cria as tabelas (001 e 002)
+    python scripts/migrate_to_azure.py --dry-run          # só conta linhas
+    python scripts/migrate_to_azure.py                    # copia
 
 Variáveis de ambiente:
-    SUPABASE_DB_URL         string de conexão Postgres do Supabase (origem principal)
-    AZURE_PG_URL  string de conexão do Azure Postgres (destino), com sslmode=require
-    TURSO_DATABASE_URL      opcional: libsql://<banco>.turso.io (origem extra)
-    TURSO_AUTH_TOKEN        opcional: token de leitura do Turso
+    SUPABASE_DB_URL               string de conexão Postgres do Supabase (origem principal)
+    AZURE_SQL_CONNECTION_STRING   string ODBC do Azure SQL (portal: Connection strings > ODBC)
+    TURSO_DATABASE_URL            opcional: libsql://<banco>.turso.io (origem extra)
+    TURSO_AUTH_TOKEN              opcional: token de leitura do Turso
 
-O schema de destino precisa existir antes (migrations/azure/001 e 002).
-A cópia é idempotente: usa INSERT ... ON CONFLICT DO NOTHING, então pode ser repetida.
+A cópia é idempotente: cada lote vai para uma tabela temporária e só entram as linhas
+cuja chave primária ainda não existe no destino. Pode ser repetida depois de uma falha.
+
+Atenção à cota grátis do Azure SQL (100 mil vCore-segundos por mês): a cópia inteira
+gasta uma parte dela. Rode num momento sem outras cargas.
 """
 from __future__ import annotations
 
 import argparse
+import datetime as dt
+import decimal
 import json
 import os
+import pathlib
+import re
 import sys
+import uuid
 from collections import defaultdict
 
 import psycopg
+import pyodbc
 import requests
 
-# Dados que não vão para o banco novo (experimentos já encerrados).
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCHEMA_FILES = [ROOT / "migrations/azure-sql/001_schema.sql",
+                ROOT / "migrations/azure-sql/002_collections_and_decks.sql"]
+
+# Dados que não vão para o banco novo (experimentos encerrados).
 SKIP_DATA = {
     "matchdeck_tournament_experiments",
     "matchdeck_tournament_branches",
@@ -33,46 +47,56 @@ SKIP_DATA = {
     "matchdeck_tournament_pairings",
     "matchdeck_deck_optimization_trials",
 }
-# Colunas removidas no schema novo.
-DROPPED_COLUMNS = {"mtg_printings": {"prices", "image_uris", "card_faces"}}
 # Idiomas gravados por extenso no Supabase -> código ISO.
 LANG_FIXES = {"Portuguese (Brazil)": "pt"}
+BATCH = 2000
 
-BATCH = 1000
+
+def apply_schema(dst) -> None:
+    cur = dst.cursor()
+    for path in SCHEMA_FILES:
+        for block in re.split(r"^GO\s*$", path.read_text(), flags=re.M):
+            if block.strip() and not all(l.strip().startswith("--") or not l.strip() for l in block.splitlines()):
+                cur.execute(block)
+        dst.commit()
+        print("aplicado:", path.name)
 
 
-def target_tables(conn) -> dict[str, list[tuple[str, str, bool]]]:
-    """Colunas do destino por tabela: (nome, tipo, é gerada)."""
-    rows = conn.execute(
+def target_tables(dst):
+    """Colunas graváveis do destino, tipo, se é identity, e a chave primária."""
+    cur = dst.cursor()
+    cols = defaultdict(list)
+    for table, col, typ, is_identity in cur.execute(
         """
-        select c.table_name, c.column_name, c.data_type, c.udt_name,
-               coalesce(c.is_generated, 'NEVER') <> 'NEVER'
-        from information_schema.columns c
-        join information_schema.tables t
-          on t.table_schema = c.table_schema and t.table_name = c.table_name
-        where c.table_schema = 'public' and t.table_type = 'BASE TABLE'
-          and c.column_name <> 'rowid'
-        order by c.table_name, c.ordinal_position
+        select t.name, c.name, ty.name, c.is_identity
+        from sys.tables t
+        join sys.columns c on c.object_id = t.object_id
+        join sys.types ty on ty.user_type_id = c.user_type_id
+        where c.is_computed = 0
+        order by t.name, c.column_id
         """
-    ).fetchall()
-    out: dict[str, list[tuple[str, str, bool]]] = defaultdict(list)
-    for table, col, data_type, udt, generated in rows:
-        typ = udt.lstrip("_") + "[]" if data_type == "ARRAY" else data_type
-        out[table].append((col, typ, generated))
-    return out
+    ).fetchall():
+        cols[table].append((col, typ, bool(is_identity)))
+    pks = defaultdict(list)
+    for table, col in cur.execute(
+        """
+        select t.name, c.name
+        from sys.indexes i
+        join sys.tables t on t.object_id = i.object_id
+        join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id
+        join sys.columns c on c.object_id = ic.object_id and c.column_id = ic.column_id
+        where i.is_primary_key = 1
+        order by t.name, ic.key_ordinal
+        """
+    ).fetchall():
+        pks[table].append(col)
+    return cols, pks
 
 
-def fk_order(conn, tables: list[str]) -> list[str]:
-    """Ordena as tabelas para que as referenciadas venham antes."""
+def fk_order(dst, tables):
     deps = defaultdict(set)
-    for child, parent in conn.execute(
-        """
-        select tc.table_name, ccu.table_name
-        from information_schema.table_constraints tc
-        join information_schema.constraint_column_usage ccu
-          on ccu.constraint_name = tc.constraint_name and ccu.table_schema = tc.table_schema
-        where tc.constraint_type = 'FOREIGN KEY' and tc.table_schema = 'public'
-        """
+    for child, parent in dst.cursor().execute(
+        "select object_name(parent_object_id), object_name(referenced_object_id) from sys.foreign_keys"
     ).fetchall():
         if child != parent:
             deps[child].add(parent)
@@ -92,60 +116,88 @@ def fk_order(conn, tables: list[str]) -> list[str]:
 
 
 def convert(value, typ: str):
+    """Converte um valor do Postgres/Turso para o que o pyodbc grava no SQL Server."""
     if value is None:
         return None
-    if typ == "jsonb":
-        if isinstance(value, str):
-            value = json.loads(value)
-        return psycopg.types.json.Jsonb(value)
-    if typ.endswith("[]") and isinstance(value, str):
-        return json.loads(value)
-    if typ == "boolean" and isinstance(value, int):
-        return bool(value)
+    if typ == "uniqueidentifier":
+        return str(value)
+    if typ == "nvarchar":
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, ensure_ascii=False)
+        return str(value)
+    if typ == "bit":
+        return bool(int(value)) if isinstance(value, (int, str)) else bool(value)
+    if typ == "datetimeoffset":
+        if isinstance(value, dt.datetime):
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=dt.timezone.utc)
+            return value.isoformat(sep=" ")
+        return str(value)
+    if typ == "decimal" and not isinstance(value, decimal.Decimal):
+        return decimal.Decimal(str(value))
     return value
 
 
-def insert_rows(dst, table: str, cols: list[tuple[str, str]], rows) -> int:
-    names = ", ".join(c for c, _ in cols)
-    params = ", ".join(f"%s::{t}" for _, t in cols)
-    sql = f"insert into {table} ({names}) values ({params}) on conflict do nothing"
-    batch, written = [], 0
-    for row in rows:
-        batch.append([convert(v, t) for v, (_, t) in zip(row, cols)])
-        if len(batch) >= BATCH:
-            with dst.cursor() as cur:
-                cur.executemany(sql, batch)
-            dst.commit()
-            written += len(batch)
-            batch = []
-    if batch:
-        with dst.cursor() as cur:
-            cur.executemany(sql, batch)
+def insert_rows(dst, table, cols, pk, rows) -> int:
+    """Grava em lotes via tabela temporária, ignorando chaves já existentes."""
+    names = ", ".join(f"[{c}]" for c, _, _ in cols)
+    has_identity = any(ident for _, _, ident in cols)
+    cur = dst.cursor()
+    cur.fast_executemany = True
+    # TOP 0 ... UNION ALL tira a propriedade IDENTITY da cópia temporária.
+    cur.execute(f"select top 0 {names} into #stage from [{table}] union all select top 0 {names} from [{table}]")
+    match = " and ".join(f"t.[{c}] = s.[{c}]" for c in pk) or "1 = 0"
+    insert = (
+        (f"set identity_insert [{table}] on; " if has_identity else "")
+        + f"insert into [{table}] ({names}) select {names} from #stage s "
+        + f"where not exists (select 1 from [{table}] t where {match})"
+        + (f"; set identity_insert [{table}] off;" if has_identity else ";")
+    )
+    placeholders = ", ".join("?" for _ in cols)
+    written, batch = 0, []
+
+    def flush():
+        nonlocal written, batch
+        if not batch:
+            return
+        cur.executemany(f"insert into #stage ({names}) values ({placeholders})", batch)
+        cur.execute(insert)
+        cur.execute("truncate table #stage")
         dst.commit()
         written += len(batch)
+        batch = []
+
+    for row in rows:
+        batch.append([convert(v, typ) for v, (_, typ, _) in zip(row, cols)])
+        if len(batch) >= BATCH:
+            flush()
+    flush()
+    cur.execute("drop table #stage")
+    dst.commit()
     return written
 
 
-def copy_from_supabase(src, dst, table, cols, dry_run) -> int:
+def copy_from_supabase(src, dst, table, cols, pk, dry_run) -> int:
     src_cols = {r[0] for r in src.execute(
         "select column_name from information_schema.columns where table_schema='public' and table_name=%s",
         (table,),
     )}
-    usable = [(c, t) for c, t in cols if c in src_cols]
+    usable = [c for c in cols if c[0] in src_cols]
     if not usable:
         return 0
-    total = src.execute(f"select count(*) from {table}").fetchone()[0]
+    total = src.execute(f'select count(*) from "{table}"').fetchone()[0]
     if dry_run or total == 0:
         return total
-    select = ", ".join(c for c, _ in usable)
+    select = ", ".join(f'"{c}"' for c, _, _ in usable)
     with src.cursor(name=f"cur_{table}") as cur:
         cur.itersize = BATCH
-        cur.execute(f"select {select} from {table}")
+        cur.execute(f'select {select} from "{table}"')
         rows = cur
         if table == "mtg_card_localizations":
-            idx = [c for c, _ in usable].index("lang")
-            rows = ([*r[:idx], LANG_FIXES.get(r[idx], r[idx]), *r[idx + 1:]] for r in cur)
-        return insert_rows(dst, table, usable, rows)
+            i = [c for c, _, _ in usable].index("lang")
+            rows = ([*r[:i], LANG_FIXES.get(r[i], r[i]), *r[i + 1:]] for r in cur)
+        insert_rows(dst, table, usable, pk, rows)
+    return total
 
 
 class Turso:
@@ -166,8 +218,10 @@ class Turso:
         return cols, rows
 
     def tables(self) -> set[str]:
-        _, rows = self.query("select name from sqlite_master where type='table'")
-        return {r[0] for r in rows}
+        return {r[0] for r in self.query("select name from sqlite_master where type='table'")[1]}
+
+    def columns(self, table: str) -> set[str]:
+        return {r[1] for r in self.query(f'pragma table_info("{table}")')[1]}
 
     def count(self, table: str) -> int:
         return int(self.query(f'select count(*) from "{table}"')[1][0][0])
@@ -183,53 +237,59 @@ class Turso:
             offset += page
 
 
+def turso_value_fix(cols):
+    """O Turso guarda JSON e arrays como texto: carrega para revalidar antes de gravar."""
+    def fix(row):
+        out = []
+        for v, (_, typ, _) in zip(row, cols):
+            if typ == "nvarchar" and isinstance(v, str) and v[:1] in "[{":
+                try:
+                    v = json.loads(v)
+                except ValueError:
+                    pass
+            out.append(v)
+        return out
+    return fix
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--apply-schema", action="store_true", help="cria as tabelas no Azure SQL e sai")
     ap.add_argument("--dry-run", action="store_true", help="só conta linhas na origem e no destino")
     ap.add_argument("--only", nargs="*", help="copiar só estas tabelas")
     args = ap.parse_args()
 
-    dst = psycopg.connect(os.environ["AZURE_PG_URL"])
+    dst = pyodbc.connect(os.environ["AZURE_SQL_CONNECTION_STRING"], autocommit=False)
+    if args.apply_schema:
+        apply_schema(dst)
+        return 0
     src = psycopg.connect(os.environ["SUPABASE_DB_URL"])
     turso = None
     if os.environ.get("TURSO_DATABASE_URL") and os.environ.get("TURSO_AUTH_TOKEN"):
         turso = Turso(os.environ["TURSO_DATABASE_URL"], os.environ["TURSO_AUTH_TOKEN"])
     turso_tables = turso.tables() if turso else set()
 
-    schema = target_tables(dst)
-    order = fk_order(dst, list(schema))
+    cols_by_table, pks = target_tables(dst)
     print(f"{'tabela':45} {'supabase':>10} {'turso':>10} {'destino':>10}")
-    for table in order:
+    for table in fk_order(dst, list(cols_by_table)):
         if args.only and table not in args.only:
             continue
-        cols = [(c, t) for c, t, gen in schema[table]
-                if not gen and c not in DROPPED_COLUMNS.get(table, set())]
         if table in SKIP_DATA:
             print(f"{table:45} {'(pulada)':>10}")
             continue
-        n_sup = copy_from_supabase(src, dst, table, cols, args.dry_run)
+        cols = cols_by_table[table]
+        n_sup = copy_from_supabase(src, dst, table, cols, pks[table], args.dry_run)
         n_turso = 0
         if table in turso_tables:
             n_turso = turso.count(table)
             if not args.dry_run and n_turso > n_sup:
-                tcols_names = set(turso.query(f'select * from "{table}" limit 1')[0])
-                tcols = [(c, t) for c, t in cols if c in tcols_names]
-                insert_rows(dst, table, tcols, turso.rows(table, [c for c, _ in tcols]))
-        n_dst = dst.execute(f"select count(*) from {table}").fetchone()[0]
+                tcols = [c for c in cols if c[0] in turso.columns(table)]
+                fix = turso_value_fix(tcols)
+                rows = (fix(r) for r in turso.rows(table, [c for c, _, _ in tcols]))
+                insert_rows(dst, table, tcols, pks[table], rows)
+        n_dst = dst.cursor().execute(f"select count(*) from [{table}]").fetchone()[0]
         print(f"{table:45} {n_sup:>10} {n_turso:>10} {n_dst:>10}")
-    if not args.dry_run:
-        # Ids copiados explicitamente: avança as sequências das colunas identity.
-        for table, col in dst.execute(
-            "select table_name, column_name from information_schema.columns "
-            "where table_schema='public' and is_identity='YES'"
-        ).fetchall():
-            dst.execute(
-                f"select setval(pg_get_serial_sequence('{table}', '{col}'), "
-                f"coalesce((select max({col}) from {table}), 0) + 1, false)"
-            )
-        dst.commit()
-    # Tabelas que só existem no Turso: listar para decidir o destino.
-    extra = sorted(turso_tables - set(schema) - {"sqlite_sequence"})
+    extra = sorted(turso_tables - set(cols_by_table) - {"sqlite_sequence"})
     if extra:
         print("\nTabelas só no Turso, sem destino no schema novo:", ", ".join(extra))
     return 0
