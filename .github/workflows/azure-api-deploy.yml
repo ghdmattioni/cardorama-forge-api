@@ -1,0 +1,107 @@
+# Deploy da API (FastAPI + Forge) no Azure Container Apps.
+#
+# - Merge na main que mexe no código da API: testa, gera a imagem Docker, publica no
+#   GitHub Container Registry (ghcr.io, grátis) e atualiza o Container App.
+# - Em Actions > "azure-api-deploy" > Run workflow dá para rodar à mão.
+#
+# Na primeira execução o ambiente e o Container App são criados (1 vCPU, 2 GiB, escala
+# até zero, no máximo 1 réplica, porque os jobs de simulação ficam em memória). Nas
+# seguintes só a imagem muda; variáveis e segredos configurados no portal são mantidos.
+# Configuração necessária: docs/azure-api-deploy.md.
+name: azure-api-deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'api.py'
+      - 'parsing.py'
+      - 'details.py'
+      - 'requirements.txt'
+      - 'Dockerfile'
+      - 'docker/**'
+      - 'examples/**'
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+  packages: write
+
+concurrency:
+  group: azure-api-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: azure-sql
+    timeout-minutes: 45
+    env:
+      APP_NAME: ${{ vars.AZURE_CONTAINERAPP_NAME || 'matchcards-api' }}
+      APP_ENV: ${{ vars.AZURE_CONTAINERAPP_ENV || 'matchcards-env' }}
+      LOCATION: ${{ vars.AZURE_LOCATION || 'brazilsouth' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Testes
+        run: |
+          python -m pip install -r requirements.txt httpx pytest
+          python -m pytest -q
+
+      - name: Nome da imagem
+        id: img
+        run: echo "ref=ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.img.outputs.ref }}
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Criar ou atualizar o Container App
+        env:
+          IMAGE: ${{ steps.img.outputs.ref }}
+          RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+          GHCR_USER: ${{ github.repository_owner }}
+          GHCR_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+        run: |
+          set -euo pipefail
+          az extension add --name containerapp --upgrade --only-show-errors
+          az provider register --namespace Microsoft.App --wait
+          az provider register --namespace Microsoft.OperationalInsights --wait
+          if ! az containerapp env show -g "$RG" -n "$APP_ENV" >/dev/null 2>&1; then
+            az containerapp env create -g "$RG" -n "$APP_ENV" -l "$LOCATION" \
+              --logs-destination none --only-show-errors
+          fi
+          if az containerapp show -g "$RG" -n "$APP_NAME" >/dev/null 2>&1; then
+            az containerapp registry set -g "$RG" -n "$APP_NAME" \
+              --server ghcr.io --username "$GHCR_USER" --password "$GHCR_TOKEN" --only-show-errors
+            az containerapp update -g "$RG" -n "$APP_NAME" --image "$IMAGE" --only-show-errors
+          else
+            az containerapp create -g "$RG" -n "$APP_NAME" --environment "$APP_ENV" \
+              --image "$IMAGE" \
+              --registry-server ghcr.io --registry-username "$GHCR_USER" --registry-password "$GHCR_TOKEN" \
+              --ingress external --target-port 8080 \
+              --cpu 1.0 --memory 2.0Gi --min-replicas 0 --max-replicas 1 \
+              --env-vars FORGE_HEAP_MB=1024 \
+              --only-show-errors
+          fi
+          URL=$(az containerapp show -g "$RG" -n "$APP_NAME" --query properties.configuration.ingress.fqdn -o tsv)
+          echo "API publicada em https://$URL" | tee -a "$GITHUB_STEP_SUMMARY"

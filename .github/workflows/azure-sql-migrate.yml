@@ -1,0 +1,100 @@
+# Migrações do banco MatchCards no Azure SQL Database.
+#
+# - Merge na main que mexe em migrations/azure-sql/ aplica os arquivos SQL pendentes.
+# - Em Actions > "azure-sql-migrate" > Run workflow dá para rodar à mão:
+#     migrate    aplica os arquivos SQL pendentes
+#     dry-run    conta linhas no Supabase, no Turso e no Azure, sem copiar
+#     copy-data  copia os dados do Supabase e do Turso (idempotente)
+#
+# O job entra no Azure por OIDC (sem senha guardada), libera o IP do runner no firewall
+# do servidor SQL só durante a execução e remove a regra no fim, mesmo se falhar.
+# Configuração necessária: docs/azure-sql-migration.md, seção "Automação no GitHub".
+name: azure-sql-migrate
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'migrations/azure-sql/**'
+  workflow_dispatch:
+    inputs:
+      task:
+        description: 'O que rodar'
+        required: true
+        default: migrate
+        type: choice
+        options: [migrate, dry-run, copy-data]
+
+permissions:
+  id-token: write
+  contents: read
+
+# Nunca duas execuções ao mesmo tempo no mesmo banco.
+concurrency:
+  group: azure-sql-migrate
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    environment: azure-sql
+    timeout-minutes: 120
+    env:
+      TASK: ${{ github.event_name == 'push' && 'migrate' || inputs.task }}
+      RULE_NAME: gh-actions-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalar driver ODBC 18 e dependências
+        run: |
+          if ! odbcinst -q -d | grep -q "ODBC Driver 18 for SQL Server"; then
+            curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | sudo gpg --dearmor -o /usr/share/keyrings/microsoft-prod.gpg
+            echo "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/$(lsb_release -rs)/prod $(lsb_release -cs) main" \
+              | sudo tee /etc/apt/sources.list.d/mssql-release.list
+            sudo apt-get update -qq
+            sudo ACCEPT_EULA=Y apt-get install -y -qq msodbcsql18
+          fi
+          python -m pip install -r scripts/requirements-migration.txt
+
+      - name: Entrar no Azure (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Liberar o IP do runner no firewall
+        run: |
+          ip=$(curl -fsS https://api.ipify.org)
+          az sql server firewall-rule create \
+            --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
+            --server "${{ vars.AZURE_SQL_SERVER }}" \
+            --name "$RULE_NAME" --start-ip-address "$ip" --end-ip-address "$ip" --output none
+          # A regra leva alguns segundos para valer.
+          sleep 30
+
+      - name: Rodar ${{ env.TASK }}
+        env:
+          AZURE_SQL_CONNECTION_STRING: ${{ secrets.AZURE_SQL_CONNECTION_STRING }}
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+        run: |
+          case "$TASK" in
+            migrate)   python scripts/migrate_to_azure.py --migrate ;;
+            dry-run)   python scripts/migrate_to_azure.py --dry-run ;;
+            copy-data) python scripts/migrate_to_azure.py ;;
+            *) echo "tarefa desconhecida: $TASK"; exit 1 ;;
+          esac
+
+      - name: Remover o IP do runner do firewall
+        if: always()
+        run: |
+          az sql server firewall-rule delete \
+            --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
+            --server "${{ vars.AZURE_SQL_SERVER }}" \
+            --name "$RULE_NAME" --output none || true
