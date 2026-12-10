@@ -1,0 +1,41 @@
+@import "tailwindcss";
+
+@theme {
+  --color-ink: #1c1917;
+  --color-paper: #faf7f2;
+  --color-accent: #b4532a;
+  --font-sans: ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
+}
+
+body {
+  background: var(--color-paper);
+  color: var(--color-ink);
+}
+
+/* Folhear a pasta (1 segundo) */
+@keyframes flip-next {
+  from {
+    transform: rotateY(-70deg);
+    opacity: 0.3;
+  }
+  to {
+    transform: rotateY(0);
+    opacity: 1;
+  }
+}
+@keyframes flip-prev {
+  from {
+    transform: rotateY(70deg);
+    opacity: 0.3;
+  }
+  to {
+    transform: rotateY(0);
+    opacity: 1;
+  }
+}
+
+/* Carta que você não tem: preto e branco */
+.missing {
+  filter: grayscale(1);
+  opacity: 0.55;
+}

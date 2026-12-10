@@ -1,0 +1,17 @@
+{
+  "name": "cardorama",
+  "private": true,
+  "packageManager": "pnpm@10.28.0",
+  "scripts": {
+    "dev": "turbo run dev",
+    "build": "turbo run build",
+    "typecheck": "turbo run typecheck",
+    "db:generate": "pnpm --filter @cardorama/db generate",
+    "db:migrate": "pnpm --filter @cardorama/db migrate",
+    "db:import": "pnpm --filter @cardorama/db import:scryfall"
+  },
+  "devDependencies": {
+    "turbo": "^2.11.14",
+    "typescript": "~6.0.3"
+  }
+}
